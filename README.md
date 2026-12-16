@@ -69,6 +69,23 @@ was nearly flat. Two runs over the same bars are byte-identical, and
 missing-symbol batches do not crash it. These are dev numbers on a
 falling window, not a promise about the forward 72 hours.
 
+## Design notes
+
+- Cash is a position: with at most four 20% slots, a fifth of equity
+  is always uninvested, and when no symbol clears the +0.8% bar the
+  bot is fully in cash apart from any pacing round trip.
+- The volatility divisor has a 0.1% floor so a near-flat series
+  cannot win the ranking on a tiny denominator alone; it still needs
+  a real +0.8% climb to qualify at all.
+- Every exit sells the whole position. Partial exits would leave
+  dust that counts against the open-position cap while moving net
+  PnL by less than the fees it costs to close later.
+- Sells are ordered before buys when the per-bar order cap binds, so
+  a stop exit is never crowded out by a fresh entry.
+- Missing bars for a symbol simply remove it from that rebalance's
+  ranking; held positions in a missing symbol are left untouched
+  until bars for it return.
+
 ## Run it
 
 ```sh

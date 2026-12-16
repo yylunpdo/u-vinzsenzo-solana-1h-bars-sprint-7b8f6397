@@ -74,6 +74,41 @@ def on_hello(state):
     next_rebalance = max(LOOKBACK, state.warmup_bars)
 
 
+def _sell_order(state, symbol):
+    """Full-exit sell order for a held symbol, or None if not held.
+
+    Every exit path (stop, trailing, rebalance rotation, pacing
+    round trip) sells the whole position: partial exits would leave
+    dust positions that still count against the open-position cap
+    while contributing nothing measurable to net PnL.
+    """
+    held = state.positions.get(symbol)
+    if held is None:
+        return None
+    return {"side": "sell", "symbol": symbol, "qty": held.qty,
+            "max_slippage_bps": MAX_SLIPPAGE_BPS}
+
+
+def _deepest_unheld(state):
+    """Unheld symbol with the deepest book, for the pacing order.
+
+    Depth is the smaller side of the quoted pool depth, so the
+    pacing round trip pays the least pool impact available; ties
+    break toward the symbol listed first in the hello, which keeps
+    the choice deterministic across the two graded runs.
+    """
+    best, best_depth = None, -1
+    for entry in state.hello["symbols"]:
+        symbol = entry["symbol"]
+        if symbol in state.positions or state.close(symbol) is None:
+            continue
+        depth = state.depth_at(symbol)
+        total = min(depth) if depth else 0
+        if total > best_depth:
+            best, best_depth = symbol, total
+    return best
+
+
 def _buy_orders(state, symbols):
     """Buy orders for unheld `symbols`, POSITION_WEIGHT of equity each."""
     orders = []
@@ -140,21 +175,11 @@ def _pacing_order(state):
         return None
     # Close an open pacing position first: second trade of the trip.
     if pacing_symbol is not None and pacing_symbol in state.positions:
-        held = state.positions[pacing_symbol]
         symbol, pacing_symbol = pacing_symbol, None
-        return {"side": "sell", "symbol": symbol, "qty": held.qty,
-                "max_slippage_bps": MAX_SLIPPAGE_BPS}
+        return _sell_order(state, symbol)
     pacing_symbol = None
     # Otherwise open one in the deepest unheld symbol (cheapest impact).
-    best, best_depth = None, -1
-    for entry in state.hello["symbols"]:
-        symbol = entry["symbol"]
-        if symbol in state.positions or state.close(symbol) is None:
-            continue
-        depth = state.depth_at(symbol)
-        total = min(depth) if depth else 0
-        if total > best_depth:
-            best, best_depth = symbol, total
+    best = _deepest_unheld(state)
     if best is None:
         return None
     scale = 10 ** state.hello["capital"]["quote_scale"]
@@ -185,8 +210,7 @@ def on_batch(state, batch):
             peak_value[symbol] > held.cost * TRAIL_ARM_RATIO
             and value < peak_value[symbol] * TRAIL_RATIO
         ):
-            orders.append({"side": "sell", "symbol": symbol, "qty": held.qty,
-                           "max_slippage_bps": MAX_SLIPPAGE_BPS})
+            orders.append(_sell_order(state, symbol))
             stopped.add(symbol)
     for symbol in list(peak_value):
         if symbol not in state.positions:
@@ -202,9 +226,7 @@ def on_batch(state, batch):
         sells = [s for s in sorted(state.positions)
                  if s not in want and s not in stopped and s != pacing_symbol]
         for symbol in sells:
-            orders.append({"side": "sell", "symbol": symbol,
-                           "qty": state.positions[symbol].qty,
-                           "max_slippage_bps": MAX_SLIPPAGE_BPS})
+            orders.append(_sell_order(state, symbol))
         if sells or stopped:
             pending_buys = want  # buys next bar, funded by the proceeds
         else:
